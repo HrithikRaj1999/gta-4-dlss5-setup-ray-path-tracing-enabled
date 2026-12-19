@@ -1,0 +1,4 @@
+# Cleaner, shinier cars: light dirt no longer makes the paint matte. The mod's default is 3.00, higher = cleaner.
+# Delete this file from rtx_comp\addon_settings to get the default back.
+# Ver: 1.3.0
+vehicle_dirt_expo = 6.00

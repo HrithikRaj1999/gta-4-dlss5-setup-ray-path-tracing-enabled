@@ -23,7 +23,7 @@ This repo contains no mod files. The installer downloads each mod from its autho
 | | |
 |---|---|
 | Game | GTA IV: The Complete Edition 1.2.0.59 (Steam or Rockstar launcher) |
-| Graphics card | RTX 50 for everything. RTX 40: no DLSS 5 neural rendering. RTX 20/30: no frame generation either. The installer switches off what the card cannot do. |
+| Graphics card | RTX 50 for everything. RTX 40: no DLSS 5 neural rendering. RTX 20/30: no frame generation either. The installer switches off what the card cannot do and picks lighter settings for slower cards (an RTX 4070 gets medium, an RTX 4060 or 3060 light). These lighter settings are untested starting values. Cards with less than 10 GB of memory do not get the HD textures unless you start the exe with `--hd-textures`. |
 | Free space | About 7 GB for the game folder, plus 4.4 GB for the downloads. The optional HD textures need about 17 GB more. |
 
 Remove any GTA IV launch options in Steam. The mod uses its own `commandline.txt`.
@@ -39,6 +39,12 @@ The mods above improve light and reflections, but most walls still use GTA IV's 
 The installer keeps the file in `packages`, so later installs from this folder need no download. The pack makes some cars look like mirrors, so the installer also adds a small fix of its own (`0_dlss5_hd_fixes`) that restores the paint.
 
 To remove the pack, delete `A_WARCACORTX` and `0_dlss5_hd_fixes` in `rtx-remix\mods` in the game folder, and the `.rar` file in `packages` and Downloads.
+
+## New Niko (optional)
+
+**Back from Vice City 1.1** by Deezyyyy gives Niko a new head, hair, beard, hands and clothes. Download both 1.1 files (the main file and "RTX Materials") from https://www.nexusmods.com/gta4/mods/1879?tab=files, leave them in Downloads and run the installer. `--no-niko` keeps the original Niko.
+
+To remove him, delete `playerped.rpf` and `pedprops.img` in `update\pc\models\cdimages` and `0_NikoGTA6` and `0_NikoGTA6Young` in `rtx-remix\mods` in the game folder, and the `NikoGTA6` files in `packages`. Your original game files are not changed.
 
 ## What it does
 
@@ -64,16 +70,18 @@ Files it replaces are saved in `_backup_dlss5_setup_<date>` in the game folder (
 | DLSS Mode | Quality | Alt+X, General |
 | DLSS RR Preset | E | Alt+X, General |
 | Frame generation | DLSS, 2x | Alt+X, General |
-| DLSS-NR (DLSS 5) | On, Model B, all intensities 1.0 | Alt+X, General |
+| DLSS-NR (DLSS 5) | On, Model B, intensities 1.0, skin structure -1 (natural faces) | Alt+X, General |
 | Texture memory | 90% of VRAM | Alt+X, Developer Settings Menu, Texture Streaming |
 | Max Anisotropy Samples | 16 | Alt+X, Developer Settings Menu, Material Filtering |
-| Sharpness | 0.6 | Alt+X, General |
+| Sharpness | 0.4 | Alt+X, General |
 | Upscaling LOD Bias (texture detail) | -0.5 | Alt+X, Developer Settings Menu, Material Filtering |
 | Saturation | 1.0 | Alt+X, Developer Settings Menu, Post-Processing, Tonemapping |
-| Purity Scale (vividness) | 1.25 | Same place |
-| Exposure, highlights, shadows, contrast | Vivid | Same place |
+| Purity Scale (vividness) | 1.1 | Same place |
+| Exposure, highlights, shadows, contrast | Natural, a little brighter | Same place |
 | Colour fading by weather and time of day | Off (`timecycle_desaturation_enabled`) | `rtx_comp\comp_settings.toml` in the game folder |
-| Colour tint by weather and time of day | Half strength (`timecycle_colorcorrection_influence`) | `rtx_comp\comp_settings.toml` in the game folder |
+| Colour by weather and time of day | 2.00, the mod's default; lower is darker and 0 gives a black screen (`timecycle_colorcorrection_influence`) | `rtx_comp\comp_settings.toml` in the game folder |
+| Sky | Less haze and whiter sunlight in the three sunny presets (`settings\sky.conf`) | `rtx_comp\weather_presets` in the game folder |
+| Cars | Light dirt no longer dulls the paint (`vehicle_dirt_expo`) | `rtx_comp\addon_settings\a_dlss5_cars.toml` in the game folder |
 | Light bounces | 1 to 4 | Alt+X, Developer Settings Menu, Pathtracing |
 | Centered Vehicle Camera | On | Esc, Controls |
 | Vehicle Camera Turn Speed | 7 (fastest) | Esc, Controls |
@@ -104,6 +112,7 @@ The mods are other people's work. All rights stay with them:
 
 - [gta4-rtx compatibility mod, Remix runtime build](https://github.com/xoxor4d/gta4-rtx) and [base mod](https://github.com/xoxor4d/gta4-rtx-base-mod) by xoxor4d and contributors
 - [FusionFix](https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix) by ThirteenAG and contributors
+- Back from Vice City Niko by [Deezyyyy](https://www.nexusmods.com/gta4/mods/1879) (not included, downloaded by you)
 - AutoPBR texture pack, from the links of the gta4-rtx project
 - A WARCACORTX HD textures by [Warcaco](https://www.nexusmods.com/gta4/mods/858) (not included, downloaded by you)
 - RTX Remix and DLSS by NVIDIA

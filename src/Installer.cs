@@ -40,6 +40,58 @@ class Package
     public long Size;
 }
 
+class Card
+{
+    public string Name;
+    public int Series;   // 20, 30, 40, 50, or 0 when it is not a GeForce RTX card
+    public int Speed;    // 2 = about an RTX 5070 Ti or faster, 1 = about an RTX 4070, 0 = slower
+    public int MemoryGb; // 0 = unknown
+    public bool FrameGen { get { return Series >= 40; } }
+    public bool Neural { get { return Series >= 50 && Speed > 0; } }
+    public bool FitsHdTextures { get { return MemoryGb == 0 || MemoryGb >= 10; } }
+}
+
+// One file inside data1.bin, read in place so nothing has to be unpacked first.
+class PartStream : Stream
+{
+    readonly FileStream file;
+    readonly long start, length;
+    long at;
+
+    public PartStream(string path, long start, long length)
+    {
+        file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+        this.start = start;
+        this.length = length;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        if (at >= length) return 0;
+        if (file.Position != start + at) file.Position = start + at;
+        int n = file.Read(buffer, offset, (int)Math.Min(count, length - at));
+        at += n;
+        return n;
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        long to = origin == SeekOrigin.Begin ? offset : origin == SeekOrigin.Current ? at + offset : length + offset;
+        if (to < 0) throw new IOException("Seek before the start of the file.");
+        return at = to;
+    }
+
+    public override bool CanRead { get { return true; } }
+    public override bool CanSeek { get { return true; } }
+    public override bool CanWrite { get { return false; } }
+    public override long Length { get { return length; } }
+    public override long Position { get { return at; } set { Seek(value, SeekOrigin.Begin); } }
+    public override void Flush() { }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
+    public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    protected override void Dispose(bool disposing) { if (disposing) file.Dispose(); base.Dispose(disposing); }
+}
+
 class PlannedFile
 {
     public Package Package;
@@ -57,15 +109,21 @@ static class Program
     const string ModeRoot = "_installer_options/mode_fullscreen/";
     const string FusionFixCfg = @"plugins\GTAIV.EFLC.FusionFix.cfg";
     const string CompSettings = @"rtx_comp\comp_settings.toml";
+    const string WeatherPresets = @"rtx_comp\weather_presets\";
+    const string CarSettings = "a_dlss5_cars.toml";
     const string HdFolder = "A_WARCACORTX";
     const string HdFixes = "0_dlss5_hd_fixes"; // Remix uses the first mod by name, so this one wins over the pack
+    const string NikoRoot = "Back from Vice City 1.1/GTA IV files/";
+    const string NikoRtxRoot = "Back from Vice City 1.1 RTX/";
     const long BackupLimit = 64L * 1024 * 1024;
 
     static string root;
+    static Dictionary<string, long[]> bin; // data1.bin: name -> offset and length, or null when the loose folders are used
     static string backupDir;
     static StreamWriter log;
-    static bool dryRun, noPause, elevated;
-    static string gameArg;
+    static bool dryRun, noPause, elevated, hdAnyway, noNiko;
+    static string gameArg, gpuArg;
+    static int vramArg;
     static readonly FieldInfo CrcField = typeof(ZipArchiveEntry).GetField("_crc32", BindingFlags.NonPublic | BindingFlags.Instance);
 
     static int Main(string[] args)
@@ -78,9 +136,16 @@ static class Program
             else if (a == "--dry-run") dryRun = true;
             else if (a == "--no-pause") noPause = true;
             else if (a == "--elevated") elevated = true;
+            else if (a == "--hd-textures") hdAnyway = true;
+            else if (a == "--no-niko") noNiko = true;
+            else if (a == "--gpu" && i + 1 < args.Length) gpuArg = args[++i];
+            else if (a == "--vram" && i + 1 < args.Length && int.TryParse(args[i + 1], out vramArg)) i++;
             else
             {
                 Console.WriteLine("Options: --game \"<folder with GTAIV.exe>\"  --dry-run (check only, change nothing)  --no-pause");
+                Console.WriteLine("         --hd-textures (install them on a card with little memory too)");
+                Console.WriteLine("         --no-niko (keep the original Niko)");
+                Console.WriteLine("         --gpu \"RTX 4070\" --vram 12 (use the settings for this card instead of the one found)");
                 return 2;
             }
         }
@@ -117,6 +182,8 @@ static class Program
         Say("GTA IV - DLSS 5 + path tracing one-click installer", ConsoleColor.Cyan);
         if (dryRun) Say("Check only: nothing will be changed.", ConsoleColor.Yellow);
 
+        OpenBin();
+
         Step(1, "Finding GTA IV");
         string game = FindGame();
         string version = FileVersionInfo.GetVersionInfo(Path.Combine(game, "GTAIV.exe")).FileVersion ?? "unknown";
@@ -135,8 +202,7 @@ static class Program
         }
 
         Step(2, "Checking this PC");
-        bool frameGen, neural;
-        DetectGpu(out frameGen, out neural);
+        Card card = DetectCard();
         bool windows10 = WindowsBuild() < 22000;
         Say("  Windows: " + (windows10 ? "10" : "11"));
         if (!File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "d3dx9_43.dll")))
@@ -146,7 +212,26 @@ static class Program
         List<Package> packages = LoadManifest();
         Package hd = packages.FirstOrDefault(p => p.Kind == "hdtextures");
         packages.Remove(hd);
+        Package niko = packages.FirstOrDefault(p => p.Kind == "niko"), nikoRtx = packages.FirstOrDefault(p => p.Kind == "niko-rtx");
+        packages.Remove(niko);
+        packages.Remove(nikoRtx);
         GetPackages(packages);
+        if (niko != null && !noNiko)
+        {
+            // The RTX materials only fit the new model, so they are never installed alone.
+            if (!FindOptional(niko)) Say("  New Niko: not found (optional, see README)");
+            else
+            {
+                packages.Add(niko);
+                if (nikoRtx != null && FindOptional(nikoRtx)) packages.Add(nikoRtx);
+                else Warn("New Niko: the 'RTX Materials' file is missing, so his skin and hair will look plain.");
+            }
+        }
+        if (hd != null && !card.FitsHdTextures && !hdAnyway && !File.Exists(Path.Combine(game, @"rtx-remix\mods\" + HdFolder + @"\mod.usd")))
+        {
+            Warn("HD textures are skipped: they need about 10 GB of graphics memory, this card has " + card.MemoryGb + " GB. To install them anyway, start this exe with --hd-textures.");
+            hd = null;
+        }
         Dictionary<string, long> hdFiles = hd == null ? null : OpenHdPack(hd);
         bool hdThere = hdFiles != null && HdFilesIn(Path.Combine(game, @"rtx-remix\mods"), hdFiles);
 
@@ -170,8 +255,9 @@ static class Program
         if (File.Exists(Path.Combine(game, @"rtx-remix\mods\" + HdFolder + @"\mod.usd"))) InstallHdFixes(game);
 
         Step(5, "Applying the settings");
-        ApplyUserConf(game, frameGen, neural);
+        ApplyUserConf(game, card);
         ApplyFusionFixCfg(game, packages);
+        ApplySkyAndCars(game);
         bool coloursDone = ApplyCompSettings(game);
         WriteMarkers(game);
 
@@ -365,7 +451,8 @@ static class Program
         if (elevated || new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new SetupException("Windows does not allow writing to " + game + ". Check the folder's permissions.");
         Say("  This folder needs administrator rights. Windows will ask for permission now.");
-        ProcessStartInfo psi = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--elevated --game \"" + game + "\"");
+        ProcessStartInfo psi = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--elevated --game \"" + game + "\""
+            + (hdAnyway ? " --hd-textures" : "") + (gpuArg != null ? " --gpu \"" + gpuArg + "\"" : "") + (vramArg > 0 ? " --vram " + vramArg : ""));
         psi.Verb = "runas";
         psi.UseShellExecute = true;
         if (log != null) { log.Dispose(); log = null; }
@@ -408,29 +495,72 @@ static class Program
         return false;
     }
 
-    static void DetectGpu(out bool frameGen, out bool neural)
+    static Card DetectCard()
     {
-        List<string> names = new List<string>();
-        try
-        {
-            using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController"))
-                foreach (ManagementBaseObject o in s.Get()) names.Add(Convert.ToString(o["Name"]));
-        }
-        catch (ManagementException) { }
+        List<Card> cards = new List<Card>();
+        if (gpuArg != null) cards.Add(RateCard(gpuArg, 0));
+        else
+            try
+            {
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController"))
+                    foreach (ManagementBaseObject o in q.Get())
+                    {
+                        string name = Convert.ToString(o["Name"]);
+                        cards.Add(RateCard(name, MemoryOf(name)));
+                    }
+            }
+            catch (ManagementException) { }
 
-        int best = 0;
-        foreach (string n in names)
+        Card best = cards.OrderByDescending(c => c.Series > 0).ThenByDescending(c => c.Speed).ThenByDescending(c => c.Series).FirstOrDefault() ?? RateCard("unknown", 0);
+        if (vramArg > 0) best.MemoryGb = vramArg;
+        Say("  Graphics: " + best.Name + (best.MemoryGb > 0 ? " (" + best.MemoryGb + " GB)" : ""));
+        if (best.Series == 0) Warn("No GeForce RTX card was found. Path tracing will probably run very slowly or not at all.");
+        Say("  DLSS 5 neural rendering: " + (best.Neural ? "ON" : best.Series >= 50 ? "OFF to save speed (you can switch it on with Alt+X)" : "OFF (needs an RTX 50 card)"));
+        Say("  Frame generation:        " + (best.FrameGen ? "ON" : "OFF (needs an RTX 40 or 50 card)"));
+        Say("  Quality:                 " + (best.Speed == 2 ? "full" : best.Speed == 1 ? "medium, to keep the game smooth on this card" : "light, to keep the game as smooth as possible on this card"));
+        if (best.Speed == 0) Say("  Tip: a screen resolution of 1920x1080 makes the biggest difference on this card.");
+        return best;
+    }
+
+    // A rough order of speed. Laptop versions are about one step slower than desktop cards with the same number.
+    static Card RateCard(string name, int memoryGb)
+    {
+        Card c = new Card();
+        c.Name = name;
+        c.MemoryGb = memoryGb;
+        Match m = Regex.Match(name, @"\bRTX\s*([2-9]0)([5-9]0)(\s*Ti)?\b", RegexOptions.IgnoreCase);
+        if (!m.Success) return c;
+        c.Series = int.Parse(m.Groups[1].Value);
+        int model = int.Parse(m.Groups[2].Value) + (m.Groups[3].Success ? 5 : 0); // 5070 Ti = 75
+        if (c.Series >= 50) c.Speed = model >= 75 ? 2 : model >= 65 ? 1 : 0;
+        else if (c.Series == 40) c.Speed = model >= 80 ? 2 : model >= 70 ? 1 : 0;
+        if (c.Speed > 0 && Regex.IsMatch(name, "laptop|max-q|mobile", RegexOptions.IgnoreCase)) c.Speed--;
+        return c;
+    }
+
+    // Win32_VideoController stops counting at 4 GB, so this reads the size the driver stored in the registry.
+    static int MemoryOf(string name)
+    {
+        const string key = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        double best = 0;
+        using (RegistryKey h = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (RegistryKey k = h.OpenSubKey(key))
         {
-            Say("  Graphics: " + n);
-            Match m = Regex.Match(n, @"GeForce RTX\s*(\d{2})\d{2}\b");
-            if (m.Success) best = Math.Max(best, int.Parse(m.Groups[1].Value));
+            if (k == null) return 0;
+            foreach (string sub in k.GetSubKeyNames().Where(n => Regex.IsMatch(n, @"^\d{4}$")))
+                try
+                {
+                    using (RegistryKey c = k.OpenSubKey(sub))
+                    {
+                        if (!name.Equals(c.GetValue("DriverDesc") as string, StringComparison.OrdinalIgnoreCase)) continue;
+                        object v = c.GetValue("HardwareInformation.qwMemorySize");
+                        if (v is long) best = Math.Max(best, (long)v);
+                        else if (v is byte[] && ((byte[])v).Length == 8) best = Math.Max(best, BitConverter.ToInt64((byte[])v, 0));
+                    }
+                }
+                catch (System.Security.SecurityException) { }
         }
-        neural = best >= 50;
-        frameGen = best >= 40;
-        if (neural) Say("  DLSS 5 neural rendering, Ray Reconstruction and frame generation: ON");
-        else if (frameGen) Warn("DLSS 5 neural rendering needs an RTX 50 card, so it will be switched off. Frame generation stays on.");
-        else if (best >= 20) Warn("DLSS 5 neural rendering needs an RTX 50 card and frame generation an RTX 40 or 50, so both will be switched off.");
-        else Warn("No GeForce RTX card was found. Path tracing will probably run very slowly or not at all.");
+        return (int)Math.Round(best / (1 << 30));
     }
 
     static int WindowsBuild()
@@ -442,13 +572,72 @@ static class Program
 
     // ---------------------------------------------------------------- packages
 
+    // The private setup has everything in data1.bin: the files one after another, then a list of
+    // "offset|length|name" lines, then the position of that list (8 bytes) and the mark "GTA4DATA".
+    static void OpenBin()
+    {
+        string path = Path.Combine(root, "data1.bin");
+        if (!File.Exists(path)) return;
+        Dictionary<string, long[]> list = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (BinaryReader r = new BinaryReader(f))
+        {
+            const string damaged = "data1.bin is damaged or was not copied completely. Copy it again.";
+            if (f.Length < 16) throw new SetupException(damaged);
+            f.Position = f.Length - 16;
+            long at = r.ReadInt64();
+            if (Encoding.ASCII.GetString(r.ReadBytes(8)) != "GTA4DATA" || at < 0 || at > f.Length - 16) throw new SetupException(damaged);
+            f.Position = at;
+            foreach (string line in Encoding.UTF8.GetString(r.ReadBytes((int)(f.Length - 16 - at))).Split('\n'))
+            {
+                string[] p = line.Split('|');
+                if (p.Length == 3) list[p[2]] = new[] { long.Parse(p[0], CultureInfo.InvariantCulture), long.Parse(p[1], CultureInfo.InvariantCulture) };
+            }
+        }
+        bin = list;
+    }
+
+    static bool HasData(string name)
+    {
+        return bin != null ? bin.ContainsKey(name) : File.Exists(Path.Combine(root, name));
+    }
+
+    static Stream OpenData(string name)
+    {
+        long[] part;
+        if (bin != null && bin.TryGetValue(name, out part)) return new PartStream(Path.Combine(root, "data1.bin"), part[0], part[1]);
+        return new FileStream(Path.Combine(root, name), FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+
+    static string[] DataLines(string name)
+    {
+        if (!HasData(name)) throw new SetupException(name + " is missing. Copy the setup folder again.");
+        using (StreamReader r = new StreamReader(OpenData(name)))
+            return r.ReadToEnd().Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+    }
+
+    static bool InBin(Package p)
+    {
+        return bin != null && bin.ContainsKey(@"packages\" + p.File);
+    }
+
+    static Stream OpenPackage(Package p)
+    {
+        return InBin(p) ? OpenData(@"packages\" + p.File)
+            : new FileStream(p.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+    }
+
+    static ZipArchive OpenZip(Package p)
+    {
+        return new ZipArchive(OpenPackage(p), ZipArchiveMode.Read);
+    }
+
     static List<Package> LoadManifest()
     {
-        string path = Path.Combine(root, @"packages\packages.txt");
-        if (!File.Exists(path))
-            throw new SetupException(@"packages\packages.txt is missing. Keep this exe in the cloned folder, next to 'packages' and 'settings'.");
+        if (!HasData(@"packages\packages.txt"))
+            throw new SetupException("The setup files are missing. Keep this exe next to 'packages' and 'settings', or next to data1.bin and data2.bin.");
         List<Package> list = new List<Package>();
-        foreach (string raw in File.ReadAllLines(path))
+        foreach (string raw in DataLines(@"packages\packages.txt"))
         {
             string line = raw.Trim();
             if (line.Length == 0 || line[0] == '#') continue;
@@ -456,7 +645,7 @@ static class Program
             if (f.Length != 5) throw new SetupException("Bad line in packages.txt: " + line);
             Package p = new Package();
             p.Kind = f[0]; p.File = f[1]; p.Size = long.Parse(f[2], CultureInfo.InvariantCulture); p.Sha256 = f[3]; p.Url = f[4];
-            p.LocalPath = Path.Combine(root, "packages", p.File);
+            p.LocalPath = bin != null && p.Kind == "hdtextures" ? Path.Combine(root, "data2.bin") : Path.Combine(root, "packages", p.File);
             list.Add(p);
         }
         return list;
@@ -464,6 +653,7 @@ static class Program
 
     static bool HasRightSize(Package p)
     {
+        if (InBin(p)) return bin[@"packages\" + p.File][1] == p.Size;
         return File.Exists(p.LocalPath) && (p.Size == 0 || new FileInfo(p.LocalPath).Length == p.Size);
     }
 
@@ -492,10 +682,10 @@ static class Program
             }
             if (p.Size == 0) continue; // checked when it was downloaded, and file by file while unpacking
             Progress bar = new Progress("  Checking " + p.File, p.Size);
-            string hash = Sha256(p.LocalPath, bar);
+            string hash = Sha256(p, bar);
             bar.Done();
             if (!hash.Equals(p.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new SetupException(p.File + " is damaged (wrong checksum). Delete it from 'packages' and run this again.");
+                throw new SetupException(p.File + " is damaged (wrong checksum). " + (InBin(p) ? "Copy data1.bin again." : "Delete it from 'packages' and run this again."));
         }
     }
 
@@ -566,10 +756,10 @@ static class Program
         }
     }
 
-    static string Sha256(string path, Progress bar)
+    static string Sha256(Package p, Progress bar)
     {
         using (SHA256 sha = new SHA256Cng())
-        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan))
+        using (Stream f = OpenPackage(p))
         {
             byte[] buf = new byte[4 << 20];
             int n;
@@ -588,16 +778,22 @@ static class Program
         foreach (Package p in packages)
         {
             string[] roots = p.Kind == "compat" ? new[] { CompatRoot, FusionFixRoot, ModeRoot }
-                : p.Kind == "basemod-source" ? new[] { "gta4-rtx-base-mod-" + BaseModCommit + "/mods/" } : new[] { "" };
-            string into = p.Kind == "basemod-source" ? @"rtx-remix\mods\" : "";
-            using (ZipArchive zip = ZipFile.OpenRead(p.LocalPath))
+                : p.Kind == "basemod-source" ? new[] { "gta4-rtx-base-mod-" + BaseModCommit + "/mods/" }
+                : p.Kind == "niko" ? new[] { NikoRoot }
+                : p.Kind == "niko-rtx" ? new[] { NikoRtxRoot + "0_NikoGTA6/", NikoRtxRoot + "0_NikoGTA6Young/" } : new[] { "" };
+            using (ZipArchive zip = OpenZip(p))
                 foreach (string prefix in roots)
+                {
+                    // 'update' is FusionFix's folder for changed game files, so the player's original Niko stays untouched.
+                    string into = p.Kind == "basemod-source" ? @"rtx-remix\mods\"
+                        : p.Kind == "niko" ? @"update\pc\models\cdimages\"
+                        : p.Kind == "niko-rtx" ? @"rtx-remix\mods\" + prefix.Substring(NikoRtxRoot.Length).Replace('/', '\\') : "";
                     foreach (ZipArchiveEntry e in zip.Entries)
                     {
                         string name = e.FullName.Replace('\\', '/');
                         if (name.EndsWith("/") || !name.StartsWith(prefix, StringComparison.Ordinal)) continue;
                         string target = into + name.Substring(prefix.Length).Replace('/', '\\');
-                        if (into.Length > 0 && !target.StartsWith(@"rtx-remix\mods\gta4rtx\")) continue;
+                        if (p.Kind == "basemod-source" && !target.StartsWith(@"rtx-remix\mods\gta4rtx\")) continue;
                         if (target.Split('\\').Contains("..") || Path.IsPathRooted(target))
                             throw new SetupException("Unsafe path in " + p.File + ": " + name);
                         if (target.Equals(FusionFixCfg, StringComparison.OrdinalIgnoreCase)) continue; // merged in step 5
@@ -610,6 +806,7 @@ static class Program
                         f.Package = p; f.Entry = e.FullName; f.Target = target; f.Length = e.Length;
                         plan[target] = f;
                     }
+                }
         }
         return plan.Values.ToList();
     }
@@ -656,7 +853,7 @@ static class Program
         written = same = kept = 0;
         Progress bar = new Progress("  Installing", plan.Sum(p => p.Length));
         foreach (IGrouping<Package, PlannedFile> group in plan.GroupBy(p => p.Package))
-            using (ZipArchive zip = ZipFile.OpenRead(group.Key.LocalPath))
+            using (ZipArchive zip = OpenZip(group.Key))
                 foreach (PlannedFile f in group)
                 {
                     ZipArchiveEntry entry = zip.GetEntry(f.Entry);
@@ -669,7 +866,7 @@ static class Program
                         bar.Add(f.Length);
                         continue;
                     }
-                    if (exists && new FileInfo(target).Length == f.Length && Crc32.OfFile(target) == crc)
+                    if (exists && (new FileInfo(target).Length == f.Length && Crc32.OfFile(target) == crc || IsOurSky(entry, f, target)))
                     {
                         same++;
                         bar.Add(f.Length);
@@ -730,12 +927,11 @@ static class Program
         File.Copy(src, dst, true);
     }
 
-    // ---------------------------------------------------------------- optional HD texture pack
+    // ---------------------------------------------------------------- optional files from Nexus Mods
 
-    // This pack cannot be in the repo and cannot be downloaded automatically: its author allows downloads only from
-    // Nexus Mods, with the player's own login. Once found, it is kept in 'packages', so later installs need nothing.
-    // Returns the files in the pack, or null when it is not available. It is optional, so nothing here stops the setup.
-    static Dictionary<string, long> OpenHdPack(Package p)
+    // These cannot be in the repo and cannot be downloaded automatically: their authors allow downloads only from
+    // Nexus Mods, with the player's own login. Once found, they are kept in 'packages', so later installs need nothing.
+    static bool FindOptional(Package p)
     {
         if (!HasRightSize(p))
         {
@@ -745,20 +941,25 @@ static class Program
                 .Where(Directory.Exists)
                 .SelectMany(d => Directory.GetFiles(d, "*" + Path.GetExtension(p.File)))
                 .FirstOrDefault(f => new FileInfo(f).Length == p.Size);
-            if (found == null)
-            {
-                Say("  HD textures: not found (optional, see the note at the end)");
-                return null;
-            }
+            if (found == null) return false;
             // A hard link keeps the file without using the space twice, even if the player empties Downloads.
             if (dryRun || File.Exists(p.LocalPath) || !CreateHardLink(p.LocalPath, found, IntPtr.Zero)) p.LocalPath = found;
         }
         Progress bar = new Progress("  Checking " + p.File, p.Size);
-        string hash = Sha256(p.LocalPath, bar);
+        string hash = Sha256(p, bar);
         bar.Done();
-        if (!hash.Equals(p.Sha256, StringComparison.OrdinalIgnoreCase))
+        if (hash.Equals(p.Sha256, StringComparison.OrdinalIgnoreCase)) return true;
+        Warn(InBin(p) ? p.File + " is damaged and will be skipped. Copy data1.bin again." : "This file is damaged and will be skipped. Delete it and download it again: " + p.LocalPath);
+        return false;
+    }
+
+    // Returns the files in the HD texture pack, or null when it is not available. It is optional, so nothing here stops the setup.
+    static Dictionary<string, long> OpenHdPack(Package p)
+    {
+        if (!HasRightSize(p) && bin != null && File.Exists(p.LocalPath)) Warn("data2.bin was not copied completely. Copy it again to get the HD textures.");
+        if (!FindOptional(p))
         {
-            Warn("The HD texture pack is damaged and will be skipped. Delete it and download it again: " + p.LocalPath);
+            Say("  HD textures: not found (optional, see the note at the end)");
             return null;
         }
 
@@ -835,11 +1036,12 @@ static class Program
     // The pack turns car paint into a mirror. Our own small mod corrects that and leaves the author's files alone.
     static void InstallHdFixes(string game)
     {
-        string source = Path.Combine(root, "settings\\" + HdFixes + "\\mod.usda");
-        if (!File.Exists(source)) { Warn(source + " is missing, so some cars may look like mirrors."); return; }
+        string source = "settings\\" + HdFixes + "\\mod.usda";
+        if (!HasData(source)) { Warn(source + " is missing, so some cars may look like mirrors."); return; }
         string folder = Path.Combine(game, @"rtx-remix\mods\" + HdFixes);
         Directory.CreateDirectory(folder);
-        File.Copy(source, Path.Combine(folder, "mod.usda"), true);
+        using (Stream from = OpenData(source))
+        using (FileStream to = File.Create(Path.Combine(folder, "mod.usda"))) from.CopyTo(to);
     }
 
     // Windows 10 and 11 come with tar.exe, which also reads RAR files.
@@ -876,20 +1078,35 @@ static class Program
     // ---------------------------------------------------------------- settings
 
     // user.conf is the file behind the Alt+X menu, so every value here can be seen and changed there.
-    static void ApplyUserConf(string game, bool frameGen, bool neural)
+    static void ApplyUserConf(string game, Card card)
     {
-        string source = Path.Combine(root, @"settings\user.conf");
-        if (!File.Exists(source)) throw new SetupException(@"settings\user.conf is missing.");
+        // Slower cards: a lower DLSS mode, and the mod author's own lighter values wherever ours cost speed
+        // (null = leave our line out, so the value from the mod's rtx.conf counts).
+        Dictionary<string, string> change = new Dictionary<string, string>();
+        if (!card.Neural) change["rtx.neuralUplift.enable"] = "False";
+        if (!card.FrameGen) { change["rtx.dlfg.enable"] = "False"; change["rtx.frameGenerationType"] = "0"; }
+        if (card.Speed < 2)
+        {
+            foreach (string k in new[] { "qualityPreset", "trainingMaxPathBounces", "terminationHeuristicThreshold", "smallestResolvableFeatureSizeMeters", "targetNumTrainingIterations" })
+                change["rtx.neuralRadianceCache." + k] = null;
+            change["rtx.qualityDLSS"] = card.Speed == 1 ? "2" : "1"; // 3 = Quality, 2 = Balanced, 1 = Performance
+            change["rtx.pathMaxBounces"] = card.Speed == 1 ? "3" : null;
+        }
+        if (card.Speed == 0)
+            foreach (string k in new[] { "rtx.pathMinBounces", "rtx.di.initialSampleCount", "rtx.enableTransmissionApproximationInIndirectRays" })
+                change[k] = null;
+        if (card.MemoryGb < 15) change["rtx.texturemanager.budgetPercentageOfAvailableVram"] = card.MemoryGb >= 10 ? "70" : "50";
+        if (card.MemoryGb < 10) change["rtx.upscalingMipBias"] = null;
+
         List<string> lines = new List<string>();
-        foreach (string raw in File.ReadAllLines(source))
+        foreach (string raw in DataLines(@"settings\user.conf"))
         {
             string line = raw.Trim();
             if (line.Length == 0 || line[0] == '#') continue;
             string key = line.Split('=')[0].Trim();
-            if (!neural && key == "rtx.neuralUplift.enable") line = key + " = False";
-            if (!frameGen && key == "rtx.dlfg.enable") line = key + " = False";
-            if (!frameGen && key == "rtx.frameGenerationType") line = key + " = 0";
-            lines.Add(line);
+            string value;
+            if (change.TryGetValue(key, out value)) line = value == null ? null : key + " = " + value;
+            if (line != null) lines.Add(line);
         }
         string target = Path.Combine(game, "user.conf");
         if (!File.Exists(target) || !File.ReadAllLines(target).SequenceEqual(lines))
@@ -906,10 +1123,10 @@ static class Program
         string target = Path.Combine(game, FusionFixCfg);
         List<string> lines = File.Exists(target) ? File.ReadAllLines(target).ToList() : new List<string>();
         string before = string.Join("\n", lines);
-        using (ZipArchive zip = ZipFile.OpenRead(packages.First(p => p.Kind == "compat").LocalPath))
+        using (ZipArchive zip = OpenZip(packages.First(p => p.Kind == "compat")))
         using (StreamReader r = new StreamReader(zip.GetEntry(ModeRoot + FusionFixCfg.Replace('\\', '/')).Open()))
             MergeIni(lines, r.ReadToEnd().Split('\n'));
-        MergeIni(lines, File.ReadAllLines(Path.Combine(root, @"settings\FusionFix.cfg")));
+        MergeIni(lines, DataLines(@"settings\FusionFix.cfg"));
         if (string.Join("\n", lines) != before)
         {
             Backup(game, FusionFixCfg);
@@ -922,13 +1139,50 @@ static class Program
     // The mod's own settings. Only our values are changed, the player's other choices stay as they are.
     // The mod creates this file when the game starts for the first time. Never add lines before that:
     // the game crashes at startup when the file holds only some of the settings.
+    // The mod reads its weather presets after the add-on settings, so the sky values have to go into the presets.
+    static string[] WithSky(string[] preset)
+    {
+        string[] after = (string[])preset.Clone();
+        foreach (string line in DataLines(@"settings\sky.conf"))
+        {
+            string key = line.StartsWith("rtx.") ? line.Split('=')[0].Trim() : null;
+            int at = key == null ? -1 : Array.FindIndex(after, l => l.Split('=')[0].Trim() == key);
+            if (at >= 0) after[at] = line.Trim();
+        }
+        return after;
+    }
+
+    static bool IsOurSky(ZipArchiveEntry entry, PlannedFile f, string target)
+    {
+        if (!f.Target.StartsWith(WeatherPresets, StringComparison.OrdinalIgnoreCase)) return false;
+        List<string> lines = new List<string>();
+        using (StreamReader r = new StreamReader(entry.Open()))
+            for (string l; (l = r.ReadLine()) != null; ) lines.Add(l);
+        return WithSky(lines.ToArray()).SequenceEqual(File.ReadAllLines(target));
+    }
+
+    static void ApplySkyAndCars(string game)
+    {
+        foreach (string file in Directory.GetFiles(Path.Combine(game, WeatherPresets), "*.conf"))
+        {
+            string[] before = File.ReadAllLines(file), after = WithSky(before);
+            if (after.SequenceEqual(before)) continue;
+            Backup(game, WeatherPresets + Path.GetFileName(file));
+            File.WriteAllLines(file, after, new UTF8Encoding(false));
+        }
+        string folder = Path.Combine(game, @"rtx_comp\addon_settings");
+        Directory.CreateDirectory(folder);
+        File.WriteAllLines(Path.Combine(folder, CarSettings), DataLines("settings\\" + CarSettings), new UTF8Encoding(false));
+        Say("  Clearer sky and cleaner cars set");
+    }
+
     static bool ApplyCompSettings(string game)
     {
         string target = Path.Combine(game, CompSettings);
         string[] before = File.Exists(target) ? File.ReadAllLines(target) : new string[0];
         string[] after = (string[])before.Clone();
         bool found = false;
-        foreach (string line in File.ReadAllLines(Path.Combine(root, @"settings\mod_colours.toml")))
+        foreach (string line in DataLines(@"settings\mod_colours.toml"))
         {
             string key = KeyOf(line);
             int at = key == null ? -1 : Array.FindIndex(after, l => KeyOf(l) == key);

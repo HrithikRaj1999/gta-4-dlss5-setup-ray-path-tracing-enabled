@@ -1,0 +1,5 @@
+# Two values of the mod's own settings (rtx_comp\comp_settings.toml). All other values there stay as they are.
+# Tint by weather and time of day: 2.00 = the mod's default, 0.00 = none
+timecycle_colorcorrection_influence = 1.00
+# Fade the colours by weather and time of day. Off lets you use the Saturation slider in Alt+X.
+timecycle_desaturation_enabled = false

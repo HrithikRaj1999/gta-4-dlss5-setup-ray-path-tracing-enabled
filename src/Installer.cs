@@ -15,6 +15,7 @@ using System.Linq;
 using System.Management;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -56,6 +57,8 @@ static class Program
     const string ModeRoot = "_installer_options/mode_fullscreen/";
     const string FusionFixCfg = @"plugins\GTAIV.EFLC.FusionFix.cfg";
     const string CompSettings = @"rtx_comp\comp_settings.toml";
+    const string HdFolder = "A_WARCACORTX";
+    const string HdFixes = "0_dlss5_hd_fixes"; // Remix uses the first mod by name, so this one wins over the pack
     const long BackupLimit = 64L * 1024 * 1024;
 
     static string root;
@@ -141,23 +144,30 @@ static class Program
 
         Step(3, "Checking the packages");
         List<Package> packages = LoadManifest();
+        Package hd = packages.FirstOrDefault(p => p.Kind == "hdtextures");
+        packages.Remove(hd);
         GetPackages(packages);
+        Dictionary<string, long> hdFiles = hd == null ? null : OpenHdPack(hd);
+        bool hdThere = hdFiles != null && HdFilesIn(Path.Combine(game, @"rtx-remix\mods"), hdFiles);
 
         Step(4, "Installing the files");
         List<PlannedFile> plan = BuildPlan(packages, windows10);
         Say("  " + plan.Count + " files, " + Gb(plan.Sum(p => p.Length)));
         if (dryRun)
         {
-            CheckSpace(game, plan);
+            CheckSpace(game, plan, hdFiles == null || hdThere ? 0 : hdFiles.Values.Sum());
             Say("");
             Say("Check finished. Everything is ready to install.", ConsoleColor.Green);
             return 0;
         }
-        CheckSpace(game, plan);
+        CheckSpace(game, plan, hdFiles == null || hdThere ? 0 : hdFiles.Values.Sum());
         backupDir = Path.Combine(game, "_backup_dlss5_setup_" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss"));
         MoveConflictsAside(game);
         int written, same, kept;
         Install(game, plan, out written, out same, out kept);
+        if (hdThere) Say("  HD textures: already up to date (" + hdFiles.Count + " files)");
+        else if (hdFiles != null) hdThere = InstallHdPack(game, hd, hdFiles);
+        if (File.Exists(Path.Combine(game, @"rtx-remix\mods\" + HdFolder + @"\mod.usd"))) InstallHdFixes(game);
 
         Step(5, "Applying the settings");
         ApplyUserConf(game, frameGen, neural);
@@ -177,6 +187,14 @@ static class Program
         Say("  Alt+X  all graphics settings (change them, then press Save Settings)");
         Say("  F4     mod menu");
         Say("  The first start takes a few minutes while shaders are built.");
+        if (hd != null && !hdThere && !File.Exists(Path.Combine(game, @"rtx-remix\mods\" + HdFolder + @"\mod.usd")))
+        {
+            Say("");
+            Say("OPTIONAL: sharper walls, roads and cars with the free HD texture pack", ConsoleColor.Yellow);
+            Say("  Its author allows downloads only from Nexus Mods, with your own free login:");
+            Say("  " + hd.Url);
+            Say("  Save it in your Downloads folder and run this installer again. It does the rest.");
+        }
         if (!coloursDone && !noPause && !Console.IsInputRedirected) FinishColoursAfterFirstStart(game);
         else if (!coloursDone) Say("  After the first start, close the game and run this again to finish the colours.");
         return 0;
@@ -596,9 +614,9 @@ static class Program
         return plan.Values.ToList();
     }
 
-    static void CheckSpace(string game, List<PlannedFile> plan)
+    static void CheckSpace(string game, List<PlannedFile> plan, long extra)
     {
-        long need = 300L * 1024 * 1024;
+        long need = 300L * 1024 * 1024 + extra;
         foreach (PlannedFile f in plan)
         {
             string t = Long(Path.Combine(game, f.Target));
@@ -711,6 +729,149 @@ static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(dst));
         File.Copy(src, dst, true);
     }
+
+    // ---------------------------------------------------------------- optional HD texture pack
+
+    // This pack cannot be in the repo and cannot be downloaded automatically: its author allows downloads only from
+    // Nexus Mods, with the player's own login. Once found, it is kept in 'packages', so later installs need nothing.
+    // Returns the files in the pack, or null when it is not available. It is optional, so nothing here stops the setup.
+    static Dictionary<string, long> OpenHdPack(Package p)
+    {
+        if (!HasRightSize(p))
+        {
+            string downloads = Reg(RegistryHive.CurrentUser, RegistryView.Default, @"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "{374DE290-123F-4565-9164-39C4925E467B}")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            string found = new[] { Path.Combine(root, "packages"), root, Environment.ExpandEnvironmentVariables(downloads) }
+                .Where(Directory.Exists)
+                .SelectMany(d => Directory.GetFiles(d, "*" + Path.GetExtension(p.File)))
+                .FirstOrDefault(f => new FileInfo(f).Length == p.Size);
+            if (found == null)
+            {
+                Say("  HD textures: not found (optional, see the note at the end)");
+                return null;
+            }
+            // A hard link keeps the file without using the space twice, even if the player empties Downloads.
+            if (dryRun || File.Exists(p.LocalPath) || !CreateHardLink(p.LocalPath, found, IntPtr.Zero)) p.LocalPath = found;
+        }
+        Progress bar = new Progress("  Checking " + p.File, p.Size);
+        string hash = Sha256(p.LocalPath, bar);
+        bar.Done();
+        if (!hash.Equals(p.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            Warn("The HD texture pack is damaged and will be skipped. Delete it and download it again: " + p.LocalPath);
+            return null;
+        }
+
+        Dictionary<string, long> files = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        List<string> lines = new List<string>();
+        if (RunTar("-tvf \"" + p.LocalPath + "\"", lines, null) != 0)
+        {
+            Warn("Windows could not open the HD texture pack, so it is skipped.");
+            return null;
+        }
+        foreach (string line in lines)
+        {
+            Match m = Regex.Match(line, @"^-\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s(.+)$");
+            if (!m.Success) continue;
+            string name = m.Groups[2].Value.Replace('/', '\\');
+            if (!name.StartsWith(HdFolder + "\\", StringComparison.OrdinalIgnoreCase)) continue; // the author's tutorial and pictures
+            string type = Path.GetExtension(name).ToLowerInvariant();
+            if (name.Split('\\').Contains("..")
+                || new[] { ".exe", ".dll", ".asi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".scr", ".msi" }.Contains(type))
+            {
+                Warn("The HD texture pack holds something unexpected (" + name + "), so it is skipped.");
+                return null;
+            }
+            files[name] = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+        }
+        Say("  HD textures: " + files.Count + " files, " + Gb(files.Values.Sum()));
+        return files.Count > 0 ? files : null;
+    }
+
+    static bool HdFilesIn(string folder, Dictionary<string, long> files)
+    {
+        return files.All(f =>
+        {
+            FileInfo i = new FileInfo(Long(Path.Combine(folder, f.Key)));
+            return i.Exists && i.Length == f.Value;
+        });
+    }
+
+    // Unpacks next to the mods folder first, so the game never sees half a pack.
+    static bool InstallHdPack(string game, Package p, Dictionary<string, long> files)
+    {
+        string target = Path.Combine(game, @"rtx-remix\mods\" + HdFolder);
+        string temp = Path.Combine(game, @"rtx-remix\_dlss5_unpack");
+        if (Directory.Exists(Long(temp))) Directory.Delete(Long(temp), true);
+        Directory.CreateDirectory(temp);
+        Progress bar = new Progress("  Installing HD textures", files.Values.Sum());
+        int code = RunTar("-xf \"" + p.LocalPath + "\" -C \"" + temp + "\" " + HdFolder, null, () =>
+        {
+            foreach (string f in files.Keys.ToList())
+            {
+                FileInfo i = new FileInfo(Long(Path.Combine(temp, f)));
+                if (!i.Exists || i.Length != files[f]) continue;
+                bar.Set(f, files[f]);
+            }
+        });
+        if (code != 0 || !HdFilesIn(temp, files))
+        {
+            Directory.Delete(Long(temp), true);
+            Console.WriteLine();
+            Warn("The HD texture pack could not be unpacked. Everything else is installed. Run this again to retry.");
+            return false;
+        }
+        bar.Done();
+        if (Directory.Exists(target))
+        {
+            Directory.CreateDirectory(backupDir);
+            Directory.Move(target, Path.Combine(backupDir, HdFolder));
+        }
+        Directory.Move(Path.Combine(temp, HdFolder), target);
+        Directory.Delete(Long(temp), true);
+        return true;
+    }
+
+    // The pack turns car paint into a mirror. Our own small mod corrects that and leaves the author's files alone.
+    static void InstallHdFixes(string game)
+    {
+        string source = Path.Combine(root, "settings\\" + HdFixes + "\\mod.usda");
+        if (!File.Exists(source)) { Warn(source + " is missing, so some cars may look like mirrors."); return; }
+        string folder = Path.Combine(game, @"rtx-remix\mods\" + HdFixes);
+        Directory.CreateDirectory(folder);
+        File.Copy(source, Path.Combine(folder, "mod.usda"), true);
+    }
+
+    // Windows 10 and 11 come with tar.exe, which also reads RAR files.
+    static int RunTar(string arguments, List<string> output, Action whileRunning)
+    {
+        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "tar.exe"), arguments);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        try
+        {
+            using (Process t = Process.Start(psi))
+            {
+                t.OutputDataReceived += (o, e) => { if (e.Data != null && output != null) output.Add(e.Data); };
+                t.ErrorDataReceived += (o, e) => { if (e.Data != null && log != null) lock (log) log.WriteLine("tar: " + e.Data); };
+                t.BeginOutputReadLine();
+                t.BeginErrorReadLine();
+                while (!t.WaitForExit(1000))
+                    if (whileRunning != null) whileRunning();
+                t.WaitForExit();
+                if (whileRunning != null) whileRunning();
+                return t.ExitCode;
+            }
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return -1; // very old Windows 10 without tar.exe
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLink(string newFile, string existingFile, IntPtr security);
 
     // ---------------------------------------------------------------- settings
 
@@ -903,6 +1064,7 @@ class Progress
     readonly Stopwatch clock = Stopwatch.StartNew();
     long done;
     int shown = -1;
+    readonly HashSet<string> counted = new HashSet<string>();
 
     public Progress(string label, long total) { this.label = label; this.total = total; }
 
@@ -913,6 +1075,12 @@ class Progress
         if (now == shown || Console.IsOutputRedirected) return;
         shown = now;
         Console.Write("\r" + label + ": " + (total > 0 ? now + "%   " : Program.Gb(done) + "   "));
+    }
+
+    // For work done by another program: counts every finished file once.
+    public void Set(string file, long size)
+    {
+        if (counted.Add(file)) Add(size);
     }
 
     public void Done()

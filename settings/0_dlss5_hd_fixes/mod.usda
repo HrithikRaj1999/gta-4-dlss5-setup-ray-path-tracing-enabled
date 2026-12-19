@@ -1,0 +1,29 @@
+#usda 1.0
+(
+    doc = "Keeps car paint looking like paint with the Warcaco HD texture pack, which turns it into a mirror."
+    customLayerData = {
+        string lightspeed_game_name = "GTAIV"
+        string lightspeed_layer_type = "replacement"
+        string lightspeed_mod_name = "0_dlss5_hd_fixes"
+        string lightspeed_mod_version = "1.0.0"
+    }
+    endTimeCode = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+over "RootNode"
+{
+    over "Looks"
+    {
+        over "mat_3F6C008F32FE3D33"
+        {
+            over "Shader"
+            {
+                custom float inputs:metallic_constant = 0
+                custom float inputs:reflection_roughness_constant = 0.045
+            }
+        }
+    }
+}

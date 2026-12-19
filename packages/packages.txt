@@ -1,7 +1,9 @@
 # kind|file|size in bytes|sha256|official download
 # Order matters: when two packages contain the same file, the later one wins.
 # Size 0 = not known in advance.
+# hdtextures is optional and never downloaded automatically: the player gets it from Nexus Mods (see README).
 compat|GTAIV-Remix-CompatibilityMod-1.8.0.zip|210831671|871d483b342fc6b35283160209331fc0304a32826aebd81862a135348feb4a99|https://github.com/xoxor4d/gta4-rtx/releases/download/v1.8.0/GTAIV-Remix-CompatibilityMod-1.8.0.zip
 runtime|GTAIV-Remix-RemixRuntime-1.8.0.zip|532340206|7db46c7fc20dfe7121c7658866eaaa4962f02ab1b37d729c63547e13f78402eb|https://github.com/xoxor4d/gta4-rtx/releases/download/v1.8.0/GTAIV-Remix-RemixRuntime-1.8.0.zip
 autopbr|GTAIV-AutoPBR-1.1.0.zip|1085052909|178d955ac0542371eaab7739e01ac85cb6c1f8e0062bc9b5d57a1b124dc9c848|https://drive.usercontent.google.com/download?id=1eaLnOcZI6n5CYMLwG_d0DWCzdxlinCsx&export=download&confirm=t
 basemod-source|gta4-rtx-base-mod-c8bad49-source.zip|0||https://codeload.github.com/xoxor4d/gta4-rtx-base-mod/zip/c8bad49d384a4f38d48276685cf7f02d2cf34bb4
+hdtextures|A_WARCACORTX-1.5.rar|7068776520|ffe45cd89b792ec029b80094a3000c0b4f8d1b198481b002edbcac2b3861e585|https://www.nexusmods.com/gta4/mods/858?tab=files

@@ -24,9 +24,21 @@ This repo contains no mod files. The installer downloads each mod from its autho
 |---|---|
 | Game | GTA IV: The Complete Edition 1.2.0.59 (Steam or Rockstar launcher) |
 | Graphics card | RTX 50 for everything. RTX 40: no DLSS 5 neural rendering. RTX 20/30: no frame generation either. The installer switches off what the card cannot do. |
-| Free space | About 7 GB for the game folder, plus 4.4 GB for the downloads |
+| Free space | About 7 GB for the game folder, plus 4.4 GB for the downloads. The optional HD textures need about 17 GB more. |
 
 Remove any GTA IV launch options in Steam. The mod uses its own `commandline.txt`.
+
+## HD textures (optional, recommended)
+
+The mods above improve light and reflections, but most walls still use GTA IV's own 2008 pictures. The free pack **A WARCACORTX 1.5** by Warcaco replaces many of them. Its author allows downloads only from Nexus Mods, so you fetch it once yourself:
+
+1. Log in to Nexus Mods and download it: https://www.nexusmods.com/gta4/mods/858?tab=files
+2. Leave the file in your Downloads folder. Don't unpack or rename it.
+3. Run `install_GTA_IV_DLSS5.exe`. It finds the file, checks it and installs it.
+
+The installer keeps the file in `packages`, so later installs from this folder need no download. The pack makes some cars look like mirrors, so the installer also adds a small fix of its own (`0_dlss5_hd_fixes`) that restores the paint.
+
+To remove the pack, delete `A_WARCACORTX` and `0_dlss5_hd_fixes` in `rtx-remix\mods` in the game folder, and the `.rar` file in `packages` and Downloads.
 
 ## What it does
 
@@ -93,6 +105,7 @@ The mods are other people's work. All rights stay with them:
 - [gta4-rtx compatibility mod, Remix runtime build](https://github.com/xoxor4d/gta4-rtx) and [base mod](https://github.com/xoxor4d/gta4-rtx-base-mod) by xoxor4d and contributors
 - [FusionFix](https://github.com/ThirteenAG/GTAIV.EFLC.FusionFix) by ThirteenAG and contributors
 - AutoPBR texture pack, from the links of the gta4-rtx project
+- A WARCACORTX HD textures by [Warcaco](https://www.nexusmods.com/gta4/mods/858) (not included, downloaded by you)
 - RTX Remix and DLSS by NVIDIA
 
 Do not add the downloaded mod files to a copy of this repo. The licence of gta4-rtx only allows downloads from its official page.
